@@ -38,7 +38,7 @@ jobs:
         include:
           - { os: macos-latest, arch: arm64 }
           - { os: macos-15-intel, arch: x64 }
-    timeout-minutes: 20
+    timeout-minutes: 15
     runs-on: ${{ matrix.os }}
     steps:
       - name: Machine
@@ -70,15 +70,20 @@ jobs:
 
       - name: Double-click it (Launch Services, no CI variable)
         run: |
-          open -a /Applications/Bellows.app
-          sleep 25
+          # perl's alarm stands in for timeout(1), which macOS lacks: nothing
+          # here may wait on a dialog for ever.
+          t() { perl -e 'alarm shift; exec @ARGV' "$@"; }
+          t 20 open -a /Applications/Bellows.app || echo "::warning::open did not return within 20 s"
+          for i in 1 2 3 4 5 6; do sleep 5; screencapture -x "out/screen-$i.png" || true; done
+          ps -axo pid,etime,command | grep -i '[B]ellows' | tee out/processes.txt || true
           if pgrep -f /Applications/Bellows.app/Contents/MacOS/Bellows > /dev/null; then
-            echo "running after 25 s" | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "running 30 s after opening" | tee -a "$GITHUB_STEP_SUMMARY"
           else
-            echo "::error::Bellows is not running 25 s after opening"; exit 1
+            echo "::error::Bellows is not running 30 s after opening"; exit 1
           fi
-          osascript -e 'tell application "System Events" to get name of every window of process "Bellows"' 2>&1 | tee out/windows.txt || true
-          screencapture -x out/screen.png || true
+          # The first-open confirmation a quarantined app shows ("downloaded from
+          # the Internet ... Open?") belongs to CoreServicesUIAgent.
+          ps -axo command | grep -i '[C]oreServicesUIAgent' | tee -a "$GITHUB_STEP_SUMMARY" || true
 
       - name: What macOS said
         if: always()
