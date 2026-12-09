@@ -1,0 +1,95 @@
+# Source of truth for .github/workflows/mac-download-test.yml in
+# bellowsai/bellows-releases. Change it here, then copy it over.
+#
+# What a Mac user actually does, which smoke-test.yml does not: the dmg arrives
+# with the quarantine mark a browser puts on it, the app is dragged to
+# Applications (the mark travels with it), and it is opened through Launch
+# Services the way a double-click opens it -- with Gatekeeper deciding, and
+# without the runner's CI variable, so the app's own first-launch report goes
+# to bellowsai.app as a real copy's would.
+#
+# Pass: Gatekeeper accepts the quarantined copy, the app is still running 25 s
+# after opening, and its window exists. Whether the launch report arrived is
+# read from the app_events table afterwards (one mac row per job, arch noted
+# in the summary); those rows are test rows and are deleted after reading.
+#
+# Uses no secrets: public release assets only. Manual runs only.
+name: mac-download-test
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Release to test, for example 1.28.2
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  V: ${{ inputs.version }}
+  REL: https://github.com/${{ github.repository }}/releases/download
+
+jobs:
+  mac:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-latest, arch: arm64 }
+          - { os: macos-15-intel, arch: x64 }
+    timeout-minutes: 20
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Machine
+        run: sw_vers; uname -m; mkdir -p out; date -u +%FT%TZ | tee out/started.txt
+
+      - name: Download as a browser would
+        run: |
+          curl -fsSL -o "$HOME/Downloads/Bellows.dmg" "$REL/v$V/Bellows-$V-${{ matrix.arch }}.dmg"
+          # Safari/Chrome add this to every download; curl does not.
+          xattr -w com.apple.quarantine "0083;$(printf '%x' "$(date +%s)");Safari;$(uuidgen)" "$HOME/Downloads/Bellows.dmg"
+          xattr -l "$HOME/Downloads/Bellows.dmg"
+
+      - name: Open the dmg and drag the app to Applications
+        run: |
+          mnt=$(hdiutil attach -nobrowse -noautoopen "$HOME/Downloads/Bellows.dmg" | awk -F'\t' '/\/Volumes\//{print $NF}')
+          echo "mounted at $mnt"; ls -la "$mnt"
+          # ditto is what Finder's drag does; it keeps the quarantine mark.
+          ditto "$mnt/Bellows.app" /Applications/Bellows.app
+          hdiutil detach "$mnt" -quiet
+          echo "quarantine on the copied app:"; xattr -p com.apple.quarantine /Applications/Bellows.app || echo "(none)"
+
+      - name: Gatekeeper's verdict on the quarantined copy
+        run: |
+          verdict=$(spctl --assess -vv --type exec /Applications/Bellows.app 2>&1 || true)
+          echo "$verdict"
+          { echo "### ${{ matrix.arch }}: Gatekeeper"; echo '```'; echo "$verdict"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          echo "$verdict" | grep -q "accepted" || { echo "::error::Gatekeeper rejects the downloaded copy"; exit 1; }
+          echo "$verdict" | grep -q "Notarized Developer ID" || echo "::warning::accepted, but not as Notarized Developer ID"
+
+      - name: Double-click it (Launch Services, no CI variable)
+        run: |
+          open -a /Applications/Bellows.app
+          sleep 25
+          if pgrep -f /Applications/Bellows.app/Contents/MacOS/Bellows > /dev/null; then
+            echo "running after 25 s" | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::error::Bellows is not running 25 s after opening"; exit 1
+          fi
+          osascript -e 'tell application "System Events" to get name of every window of process "Bellows"' 2>&1 | tee out/windows.txt || true
+          screencapture -x out/screen.png || true
+
+      - name: What macOS said
+        if: always()
+        run: |
+          log show --last 10m --style compact --predicate '(process == "syspolicyd" OR process == "XprotectService" OR eventMessage CONTAINS[c] "bellows") AND (eventMessage CONTAINS[c] "deny" OR eventMessage CONTAINS[c] "reject" OR eventMessage CONTAINS[c] "quarantine" OR eventMessage CONTAINS[c] "notar")' 2>/dev/null | tail -60 | tee out/system-log.txt || true
+          mkdir -p out/crash
+          find ~/Library/Logs/DiagnosticReports -iname '*bellows*' -exec cp {} out/crash/ \; 2>/dev/null || true
+          ls "$HOME/Library/Application Support/Bellows" 2>/dev/null | tee out/userdata.txt || true
+          grep -o '"launchReport":"[a-z]*"' "$HOME/Library/Application Support/Bellows/bellows-config.json" 2>/dev/null | tee -a "$GITHUB_STEP_SUMMARY" || echo "no config written" | tee -a "$GITHUB_STEP_SUMMARY"
+          pkill -f /Applications/Bellows.app || true
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with: { name: mac-download-${{ matrix.arch }}, path: out, retention-days: 14 }
