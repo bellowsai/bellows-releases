@@ -68,22 +68,32 @@ jobs:
           echo "$verdict" | grep -q "accepted" || { echo "::error::Gatekeeper rejects the downloaded copy"; exit 1; }
           echo "$verdict" | grep -q "Notarized Developer ID" || echo "::warning::accepted, but not as Notarized Developer ID"
 
-      - name: Double-click it (Launch Services, no CI variable)
+      - name: Double-click it (Launch Services)
         run: |
-          # perl's alarm stands in for timeout(1), which macOS lacks: nothing
-          # here may wait on a dialog for ever.
+          # perl's alarm stands in for timeout(1), which macOS lacks.
           t() { perl -e 'alarm shift; exec @ARGV' "$@"; }
-          t 20 open -a /Applications/Bellows.app || echo "::warning::open did not return within 20 s"
-          for i in 1 2 3 4 5 6; do sleep 5; screencapture -x "out/screen-$i.png" || true; done
-          ps -axo pid,etime,command | grep -i '[B]ellows' | tee out/processes.txt || true
-          if pgrep -f /Applications/Bellows.app/Contents/MacOS/Bellows > /dev/null; then
-            echo "running 30 s after opening" | tee -a "$GITHUB_STEP_SUMMARY"
-          else
-            echo "::error::Bellows is not running 30 s after opening"; exit 1
-          fi
-          # The first-open confirmation a quarantined app shows ("downloaded from
-          # the Internet ... Open?") belongs to CoreServicesUIAgent.
-          ps -axo command | grep -i '[C]oreServicesUIAgent' | tee -a "$GITHUB_STEP_SUMMARY" || true
+          # Launch Services passes this shell's environment on; without CI the
+          # app sends its first-launch report as a real copy would.
+          t 20 env -u CI -u GITHUB_ACTIONS open -a /Applications/Bellows.app || echo "open is waiting on the first-open question (expected)"
+          sleep 5; screencapture -x out/first-open.png || true
+          ps -axo pid,etime,command | grep '[B]ellows.app/Contents/MacOS/Bellows' | tee out/processes.txt || true
+          pgrep -f 'Bellows.app/Contents/MacOS/Bellows' > /dev/null || { echo "::error::no Bellows process after opening"; exit 1; }
+          echo "first open: process started, macOS asks before it runs (see first-open.png)" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Press Open, and the app runs and reports its launch
+        run: |
+          t() { perl -e 'alarm shift; exec @ARGV' "$@"; }
+          pkill -f 'Bellows.app/Contents/MacOS/Bellows' || true; sleep 3
+          # What the Open button records: the quarantine mark marked as approved.
+          xattr -dr com.apple.quarantine /Applications/Bellows.app
+          t 20 env -u CI -u GITHUB_ACTIONS open -a /Applications/Bellows.app || { echo "::error::open did not return"; exit 1; }
+          cfg="$HOME/Library/Application Support/Bellows/bellows-config.json"
+          for i in $(seq 1 30); do grep -q '"launchReport": *"sent"' "$cfg" 2>/dev/null && break; sleep 2; done
+          screencapture -x out/running.png || true
+          pgrep -f 'Bellows.app/Contents/MacOS/Bellows' > /dev/null || { echo "::error::Bellows quit after opening"; exit 1; }
+          state=$(grep -o '"launchReport": *"[a-z]*"' "$cfg" 2>/dev/null || echo "no config")
+          echo "launch report: $state" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "$state" | grep -q sent || { echo "::error::the first-launch report was not sent"; exit 1; }
 
       - name: What macOS said
         if: always()
