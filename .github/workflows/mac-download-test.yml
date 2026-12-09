@@ -92,4 +92,7 @@ jobs:
 
       - uses: actions/upload-artifact@v7
         if: always()
-        with: { name: mac-download-${{ matrix.arch }}, path: out, retention-days: 14 }
+        with:
+          name: mac-download-${{ matrix.arch }}
+          path: out
+          retention-days: 14
